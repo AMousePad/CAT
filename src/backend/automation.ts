@@ -300,7 +300,10 @@ export class Automation {
         label: `CAT ${owner.catalog.presets.find(preset => preset.id === slot.presetId)?.name ?? slot.presetId}`,
         connectionId: prompt.connectionId, model: streamModel(prompt), session: owner.session,
         messages: withPresetNote(prompt.messages, preparation.mixedPresets === true) }, () => owner.preparation !== preparation);
-      if (!messages) break;
+      if (!messages) {
+        if (index > 0) throw new Error("LumiCache disconnected during review. Retry generating swipes.");
+        break;
+      }
       prompt.messages = messages; prompt.cacheCheckId = id;
     }
     this.armDeadline(owner);

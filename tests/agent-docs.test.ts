@@ -6,7 +6,7 @@ import manifest from "../spindle.json";
 function fixture() {
   let handler!: (context: { requesterExtensionId: string }) => Promise<any>;
   let envelope: unknown, reads = 0;
-  const api = { rpcPool: {
+  const api = { host: { capabilities: { "account-scoped-rpc-pool-v1": 1 } }, rpcPool: {
     handle: (endpoint: string, fn: typeof handler, policy: unknown) => {
       expect(endpoint).toBe("phoneline"); expect(policy).toEqual({ requires: ["characters"] }); handler = fn;
     },
@@ -57,4 +57,26 @@ test("docs reject malformed, unknown and write requests without exposing control
   expect(await f.call({ op: "write_field", surfaceId: "cat_docs", itemId: "overview", field: "text", value: "changed" })).toEqual({ ok: false, error: "CAT documentation is read-only." });
   await expect(f.call({ op: "activation", enabled: true })).rejects.toThrow("only serves documentation");
   expect((await f.call({ op: "read_item", surfaceId: "cat_docs", itemId: "overview" })).value).toContain("CAT (Concurrent");
+});
+
+test("account registration isolates docs requests and runs once per account", async () => {
+  const handlers: Array<(context: { requesterExtensionId: string }) => Promise<unknown>> = [];
+  const api = { host: { capabilities: { "account-scoped-rpc-pool-v1": 1 } }, rpcPool: {
+    handle: (_: string, handler: typeof handlers[number]) => handlers.push(handler),
+    read: async () => ({ op: "system_prompt", userId: "guest" }),
+  } } as unknown as SpindleAPI;
+  const activate = registerAgentDocs(api);
+  expect(handlers).toHaveLength(1);
+  activate("owner"); activate("guest"); activate("guest");
+  expect(handlers).toHaveLength(3);
+  const ctx = { requesterExtensionId: "lumiagent" };
+  await expect(handlers[1](ctx)).rejects.toThrow("account");
+  expect(await handlers[2](ctx)).toHaveProperty("text");
+});
+
+test("an unscoped host fails before publishing the guide", () => {
+  const api = { host: { capabilities: {} }, rpcPool: {
+    handle() { throw new Error("Unexpected global registration"); },
+  } } as unknown as SpindleAPI;
+  expect(() => registerAgentDocs(api)).toThrow("account-scoped Shared RPC");
 });

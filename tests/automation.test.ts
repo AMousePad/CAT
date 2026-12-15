@@ -395,5 +395,20 @@ test("a declined LumiCache review stops the swipes before a reply is created", a
   await waitFor(() => f.sent.some(sent => sent.view?.phase === "error"));
   expect(f.sent.at(-1).view.detail).toContain("LumiCache cancelled");
   expect(f.generated).toHaveLength(0);
-  expect(requests.map(request => request.op)).toEqual(["check"]);
+  expect(requests.map(request => request.op)).toEqual(["check", "finish"]);
+  expect(requests[1]).toMatchObject({ id: requests[0].id, success: false });
+});
+
+test("losing LumiCache between two profiles stops the whole batch", async () => {
+  const { f, requests } = cacheFixture(request => {
+    if (request.slotId === "second") throw new Error('Shared RPC endpoint "lumicache.cat" is not registered');
+    return { status: "done", messages: request.messages };
+  });
+  f.catalog.settings.slots.push({ id: "second", presetId: "p", connectionId: null });
+  await f.arm(); await f.context();
+  f.emit("GENERATION_STOPPED", { generationId: "native", chatId: "chat" });
+  await waitFor(() => f.generated.length > 0 || f.sent.some(sent => sent.view?.phase === "error"));
+  expect(f.generated).toHaveLength(0);
+  expect(f.sent.at(-1).view.detail).toContain("Retry");
+  expect(requests.at(-1)).toMatchObject({ op: "finish", id: requests[0].id, success: false });
 });

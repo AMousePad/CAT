@@ -13,14 +13,17 @@ import { Forks } from "./forks";
 import { restoreRunHistory } from "./run-history";
 import { registerAgentDocs } from "./agent-docs";
 declare const spindle: SpindleAPI;
-registerAgentDocs(spindle);
+const activateDocs = registerAgentDocs(spindle);
+spindle.on("CHAT_SWITCHED", (_, user) => { if (user) activateDocs(user); });
 const storage = new Storage(spindle.userStorage);
 const leases = new Leases();
 const variableCapture = new VariableCapture(spindle);
 const forks = new Forks(spindle, storage);
 const variableSelection = new VariableSelection(spindle, (user, chat) => forks.ensure(user, chat));
 const active = new Map<string, string>();
-spindle.on("GENERATION_STARTED", (p, user) => { if (user) active.set(`${user}:${p.chatId}`, p.generationId); });
+spindle.on("GENERATION_STARTED", (p, user) => {
+  if (user) { active.set(`${user}:${p.chatId}`, p.generationId); activateDocs(user); }
+});
 for (const event of ["GENERATION_ENDED", "GENERATION_STOPPED"] as const) spindle.on(event, (payload, user) => {
   const p = payload as { chatId: string; generationId: string };
   const key = `${user}:${p.chatId}`;
@@ -51,6 +54,7 @@ spindle.on("MESSAGE_DELETED", (raw, userId) => {
 });
 
 spindle.onFrontendMessage(async (raw, userId, session) => {
+  activateDocs(userId);
   if (!raw || typeof raw !== "object") return;
   const msg = raw as Record<string, unknown>;
   if (msg.type !== "request" || typeof msg.id !== "string" || msg.id.length > 100 || !session) return;

@@ -7,8 +7,8 @@
   "packageManager": "bun@1.4.4",
   "engines": { "bun": ">=1.4.4" },
   "scripts": {
-    "build:backend": "bun build src/backend.ts --outfile dist/backend.js --target bun",
-    "build:frontend": "bun build src/frontend.ts --outfile dist/frontend.js --target browser",
+    "build:backend": "bun build src/host-backend.ts --outfile dist/backend.js --target bun",
+    "build:frontend": "bun build src/host-frontend.ts --outfile dist/frontend.js --target browser",
     "build": "bun run typecheck && bun run build:backend && bun run build:frontend",
     "deploy": "powershell.exe -NoProfile -File scripts/deploy.ps1",
     "package": "bun scripts/package.ts",

@@ -27,12 +27,28 @@ Unsupported: group chats, multiplayer rooms, Council with members enabled, tempo
 Cache pause: open LumiCache in the sending browser, inspect/approve or cancel there; missing browser approval may time out. Docs bridge unavailable: enable both extensions and grant CAT's characters permission for LumiAgent's request-envelope handshake, then restart/refresh discovery. CAT docs require no focused character or live browser and expose no chat/user content.` },
 ] as const;
 
-export function registerAgentDocs(api: Pick<SpindleAPI, "rpcPool">) {
+export function registerAgentDocs(api: Pick<SpindleAPI, "rpcPool" | "host">) {
+  if (!api.host?.capabilities["account-scoped-rpc-pool-v1"]) throw new Error("CAT requires account-scoped Shared RPC. Update Lumiverse.");
+  const registered = new Set<string>();
+  // The guide is public even before the owner's first callback.
+  try { register(api); }
+  catch (error) {
+    if (!(error instanceof Error && error.message === "Shared RPC requires an account context")) throw error;
+  }
+  return (user: string) => {
+    if (!user || registered.has(user)) return;
+    register(api, user);
+    registered.add(user);
+  };
+}
+
+function register(api: Pick<SpindleAPI, "rpcPool">, user?: string) {
   api.rpcPool.handle("phoneline", async context => {
     if (context.requesterExtensionId !== "lumiagent") throw new Error("Only LumiAgent may use this bridge.");
     const raw = await api.rpcPool.read("lumiagent.phoneline_request");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Malformed CAT bridge request.");
     const request = raw as Record<string, unknown>;
+    if (user && request.userId !== undefined && request.userId !== user) throw new Error("CAT request belongs to another account.");
     switch (request.op) {
       case "describe": return { extension: { id: "another_one", name: "Concurrent Alternate Trajectories" },
         surfaces: [{ id: DOCS_SURFACE, label: "CAT guide", scope: "global", description: "Read-only LLM help. List topics, then read one topic; no CAT controls." }] };

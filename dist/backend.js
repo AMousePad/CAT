@@ -1,7 +1,17 @@
 // @bun
+var __esm = (fn, res, err) => () => {
+  if (fn)
+    try {
+      res = fn(fn = 0);
+    } catch (e) {
+      err = [e];
+    }
+  if (err)
+    throw err[0];
+  return res;
+};
+
 // src/shared.ts
-var MAX_SWIPES = 20;
-var MAX_HISTORY = 20;
 function normalizeSettings(raw) {
   const value = raw && typeof raw === "object" ? raw : {};
   const slots = [];
@@ -36,6 +46,7 @@ function validateSlots(slots, presets, connections) {
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
+var MAX_SWIPES = 20, MAX_HISTORY = 20;
 
 // src/backend/storage.ts
 class Storage {
@@ -154,6 +165,7 @@ class Storage {
     });
   }
 }
+var init_storage = () => {};
 
 // src/backend/leases.ts
 class Leases {
@@ -191,7 +203,6 @@ class Leases {
 }
 
 // src/generation/preset-context.ts
-var PRESET_CHANGE_NOTE = "Note: Your instructions have changed, ensure you only generate prose-adjacent items that are **currently** specified. Do not generate structures based on past messages.";
 function usesMultiplePresets(messages, presetIds) {
   const used = new Set(presetIds);
   for (const message of messages) {
@@ -213,6 +224,7 @@ async function contentHash(content) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
   return Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
 }
+var PRESET_CHANGE_NOTE = "Note: Your instructions have changed, ensure you only generate prose-adjacent items that are **currently** specified. Do not generate structures based on past messages.";
 
 // src/generation/parallel-run.ts
 class ParallelRun {
@@ -388,12 +400,9 @@ class ParallelRun {
     return this.record;
   }
 }
+var init_parallel_run = () => {};
 
 // src/backend/lumicache.ts
-var POLICY = { requires: ["generation"] };
-var REVIEW_LIMIT_MS = 300000;
-var notRegistered = (error) => /not registered/i.test(errorText(error));
-
 class LumiCacheLink {
   api;
   pollMs;
@@ -415,12 +424,27 @@ class LumiCacheLink {
     return work;
   }
   async check(input, cancelled) {
-    try {
-      await this.send({ op: "check", ...input });
-    } catch (error) {
-      if (notRegistered(error))
-        return null;
-      throw error;
+    for (let attempt = 0;; attempt++) {
+      try {
+        await this.send({ op: "check", ...input });
+        break;
+      } catch (error) {
+        if (!notRegistered(error, "lumicache.cat"))
+          throw error;
+        if (attempt === 3) {
+          try {
+            await this.api.rpcPool.read("lumicache.status");
+          } catch (statusError) {
+            if (notRegistered(statusError, "lumicache.status"))
+              return null;
+            throw statusError;
+          }
+          throw new Error("LumiCache is starting. Retry generating swipes.");
+        }
+        await Bun.sleep(this.pollMs);
+        if (cancelled())
+          throw new Error("Stopped before generating swipes.");
+      }
     }
     const deadline = Date.now() + REVIEW_LIMIT_MS;
     while (Date.now() < deadline) {
@@ -431,17 +455,20 @@ class LumiCacheLink {
       const result = await this.read(input.id);
       if (result?.status === "done")
         return result.messages;
-      if (result?.status === "error")
+      if (result?.status === "error") {
+        await this.finish(input.id, input.userId, false);
         throw new Error(result.error);
+      }
       await Bun.sleep(this.pollMs);
     }
+    await this.send({ op: "cancel", id: input.id });
     throw new Error("LumiCache did not answer in time. Retry sending.");
   }
   async read(id) {
     try {
       return await this.api.rpcPool.read(`lumicache.cat_result.${id}`);
     } catch (error) {
-      if (notRegistered(error))
+      if (notRegistered(error, `lumicache.cat_result.${id}`))
         return null;
       throw error;
     }
@@ -450,13 +477,12 @@ class LumiCacheLink {
     return this.send({ op: "finish", id, userId, success });
   }
 }
+var POLICY, REVIEW_LIMIT_MS = 300000, notRegistered = (error, endpoint) => errorText(error).includes(`Shared RPC endpoint "${endpoint}" is not registered`);
+var init_lumicache = __esm(() => {
+  POLICY = { requires: ["generation"] };
+});
 
 // src/backend/automation.ts
-var streamModel = (prompt) => {
-  const model = prompt.parameters.model;
-  return typeof model === "string" && model.trim() ? model.trim() : prompt.model;
-};
-
 class Automation {
   api;
   storage;
@@ -873,8 +899,11 @@ class Automation {
         session: owner.session,
         messages: withPresetNote(prompt.messages, preparation.mixedPresets === true)
       }, () => owner.preparation !== preparation);
-      if (!messages)
+      if (!messages) {
+        if (index > 0)
+          throw new Error("LumiCache disconnected during review. Retry generating swipes.");
         break;
+      }
       prompt.messages = messages;
       prompt.cacheCheckId = id;
     }
@@ -1138,6 +1167,14 @@ class Automation {
     }
   }
 }
+var streamModel = (prompt) => {
+  const model = prompt.parameters.model;
+  return typeof model === "string" && model.trim() ? model.trim() : prompt.model;
+};
+var init_automation = __esm(() => {
+  init_parallel_run();
+  init_lumicache();
+});
 
 // src/backend/inspection.ts
 async function inspectChat(api, active, chatId, userId) {
@@ -1182,6 +1219,7 @@ async function findSwipe(run, stepIndex, message) {
     return expected;
   throw new Error("This swipe is not available yet.");
 }
+var init_swipe_selection = () => {};
 
 // src/backend/select-swipe.ts
 async function selectSwipe(api, run, stepIndex, applyVariables) {
@@ -1197,6 +1235,9 @@ async function selectSwipe(api, run, stepIndex, applyVariables) {
   await api.chat.updateMessage(run.chatId, run.messageId, { swipe_id: swipe });
   await applyVariables?.();
 }
+var init_select_swipe = __esm(() => {
+  init_swipe_selection();
+});
 
 // src/generation/variable-state.ts
 function variableMap(value) {
@@ -1299,6 +1340,7 @@ class VariableCapture {
         this.captures.delete(token);
   }
 }
+var init_variable_capture = () => {};
 
 // src/backend/run-history.ts
 async function restoreRunHistory(api, storage, user, chat, messages, skip = () => false) {
@@ -1363,6 +1405,7 @@ async function restoreRunHistory(api, storage, user, chat, messages, skip = () =
   });
   return true;
 }
+var init_run_history = () => {};
 
 // src/backend/chat-metadata.ts
 async function compareChatMetadata(api, user, chatId, expected, metadata, messages, target) {
@@ -1376,8 +1419,6 @@ async function compareChatMetadata(api, user, chatId, expected, metadata, messag
 }
 
 // src/backend/forks.ts
-var keyedChanges = (changes) => new Map(changes.map((change) => [`${change.scope}:${change.key}`, change]));
-var variableValue = (state, change) => Object.hasOwn(state[change.scope] ?? {}, change.key) ? state[change.scope][change.key] : null;
 function capturedValues(data) {
   const baseline = keyedChanges(data.slots.flatMap((slot) => slot.changes));
   const values = new Map([...baseline.keys()].map((key) => [key, new Set]));
@@ -1574,6 +1615,10 @@ class Forks {
     return true;
   }
 }
+var keyedChanges = (changes) => new Map(changes.map((change) => [`${change.scope}:${change.key}`, change])), variableValue = (state, change) => Object.hasOwn(state[change.scope] ?? {}, change.key) ? state[change.scope][change.key] : null;
+var init_forks = __esm(() => {
+  init_run_history();
+});
 
 // src/backend/variable-selection.ts
 class VariableSelection {
@@ -1670,6 +1715,9 @@ class VariableSelection {
     return compareChatMetadata(this.api, user, chatId, metadata, next, messages, target);
   }
 }
+var init_variable_selection = __esm(() => {
+  init_forks();
+});
 
 // src/backend/message-contexts.ts
 async function restoreMessageContexts(api, chatId, history) {
@@ -1695,34 +1743,27 @@ async function restoreMessageContexts(api, chatId, history) {
   const summaries = new Map(messages.map((message) => [message.id, { index: message.index_in_chat, name: message.name }]));
   return Object.fromEntries(history.filter((run) => run.chatId === chatId && run.messageId).map((run) => [run.messageId, summaries.get(run.messageId) ?? null]));
 }
+var init_message_contexts = () => {};
 
 // src/backend/agent-docs.ts
-var DOCS_SURFACE = "cat_docs";
-var DOCS_HINT = 'CAT help: list_external({surface_id:"cat_docs"}), then read_external({surface_id:"cat_docs",item_id:<topic>}). Read-only docs; CAT controls are in its drawer/hotbar.';
-var topics = [
-  { id: "overview", label: "Setup, scope, cost", text: `CAT (Concurrent Alternate Trajectories; extension another_one) generates parallel alternate swipes of one assistant message. Each selected profile has its own preset and connection/model, with streaming, reasoning, regex rendering and variables retained per swipe.
-Start: CAT sidebar > Settings > Add profile; choose preset and optional connection; open a supported chat; Enable; send normally. Swipes tab shows runs; composer cat icon selects profiles and toggles CAT. Read profiles for configuration, generation for lifecycle, swipes for history/state, troubleshooting for limits.
-One selected profile = one model request: N profiles incur N requests. Separate connections per profile may help provider cache setups; CAT does not guarantee caching. LumiCache can review prepared requests.
-This bridge serves documentation only. It cannot inspect/change CAT settings, enable/disable, generate, select swipes or stop requests. Guide the user through CAT UI; do not invent CAT agent tools or edit its private storage.` },
-  { id: "profiles", label: "Profiles, connections, hotbar", text: `CAT > Settings: Add profile (maximum 20); select a native Lumiverse preset and explicit connection or "Connection active when enabled". The latter resolves when CAT arms for that chat/send, not independently midway through a run. Duplicate presets/connections are allowed. Remove with \xD7; drag to reorder or use Up/Down on the drag handle. Changes save automatically. Disable CAT to edit; Refresh lists reloads presets/connections.
-All configured profiles must have valid presets/connections, even if deselected. Deleted/unavailable choices must be replaced. LumiRealm/Risu presets are excluded.
-Composer cat icon / input-bar CAT action: enable/disable; switch profiles ON/OFF; Manage profiles opens Settings. Keep at least one selected. Selection and enabled state persist across sends, reloads and chat forks; selection changes affect following runs. Settings/activation belong to the user, history to each chat.
-CAT tab displays cat photos; icons/backgrounds rotate on interaction. These are decorative and do not affect generation.` },
-  { id: "generation", label: "Send, stream, stop, cache review", text: `Enable CAT in a private single-character text chat; send normally. CAT intercepts normal browser sends, prepares each selected profile's prompt, then streams requests concurrently into one assistant message's swipes. Dry runs and non-normal generation modes are not CAT runs. Navigate swipes while streaming; each retains its preset's formatting/regex and reasoning.
-Mixed-preset history/selection adds a short instruction to use currently specified prose structures rather than repeat old preset templates. A single-profile CAT setup can switch presets while retaining old messages' rendering.
-Once a send reaches Lumiverse, preparation/generation runs on the server: navigating away or closing the browser does not stop it. Lumiverse must stay running. Reopen the chat to recover saved replies/history. This does not promise recovery across a server/extension restart.
-Stop in Swipes, the composer, or "Stop parallel swipes" cancels active requests; Disable also disarms/stops. Already generated text may remain. A new message can stop previous swipes. Wait for completion or stop before starting another run.
-With LumiCache installed, all profile prompts pass review/force consistency before any swipe starts. Declining one review stops the batch. Handle send approvals in LumiCache, not through the docs bridge.` },
-  { id: "swipes", label: "History, rendering, variables, forks", text: `Swipes tab: current/recent runs show message number, character, time, each profile's preset/connection, progress and errors. Up to 20 runs are retained per chat. Click a non-waiting row for the latest message to open its swipe; older run rows are informational. Use native chat swipe navigation where available. Some requests can fail while others finish; inspect each row's error before retrying.
-Each swipe retains its own preset context and reasoning. Selecting a swipe restores its captured variable state through Lumiverse; avoid manually overwriting CAT metadata or variable snapshots. A variable error means state could not be applied; resolve it before continuing.
-Forks and native chat export/import preserve message-linked CAT data; restored histories use the new chat/message identities. Native history restoration also restores preset contexts. Deleted messages lose their history entries. Edits/deletions during streaming can invalidate a run; CAT must not recreate deleted messages.
-Browser reopening restores saved runs, not transient model execution after a server restart.` },
-  { id: "troubleshooting", label: "Requirements and failure recovery", text: `Requires a current Lumiverse build with CAT's background generation, managed messages, per-swipe preset/reasoning/variables and conditional metadata support; follow the exact "Update Lumiverse" error. Extension minimum is 1.3.0, but required capabilities must also be present.
-Unsupported: group chats, multiplayer rooms, Council with members enabled, temporary chats with presets disabled, LumiRealm/Risu presets. Chats with attachments fall back to ordinary Lumiverse generation because CAT is text-only. Use a private single-character text chat, native presets and Council off.
-"Add a profile"/unavailable choices: Disable, fix every profile in Settings, Refresh lists, Enable. "Another browser controls CAT": disable there first; detached server work may still be running. "Wait"/fork switching: let it finish or Stop. Preparation/provider errors: inspect Swipes details and check the selected connection/preset; a failed batch may leave successful/partial swipes, so inspect before resending.
-Cache pause: open LumiCache in the sending browser, inspect/approve or cancel there; missing browser approval may time out. Docs bridge unavailable: enable both extensions and grant CAT's characters permission for LumiAgent's request-envelope handshake, then restart/refresh discovery. CAT docs require no focused character or live browser and expose no chat/user content.` }
-];
 function registerAgentDocs(api) {
+  if (!api.host?.capabilities["account-scoped-rpc-pool-v1"])
+    throw new Error("CAT requires account-scoped Shared RPC. Update Lumiverse.");
+  const registered = new Set;
+  try {
+    register(api);
+  } catch (error) {
+    if (!(error instanceof Error && error.message === "Shared RPC requires an account context"))
+      throw error;
+  }
+  return (user) => {
+    if (!user || registered.has(user))
+      return;
+    register(api, user);
+    registered.add(user);
+  };
+}
+function register(api, user) {
   api.rpcPool.handle("phoneline", async (context) => {
     if (context.requesterExtensionId !== "lumiagent")
       throw new Error("Only LumiAgent may use this bridge.");
@@ -1730,6 +1771,8 @@ function registerAgentDocs(api) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw))
       throw new Error("Malformed CAT bridge request.");
     const request = raw;
+    if (user && request.userId !== undefined && request.userId !== user)
+      throw new Error("CAT request belongs to another account.");
     switch (request.op) {
       case "describe":
         return {
@@ -1759,26 +1802,34 @@ function registerAgentDocs(api) {
     }
   }, { requires: ["characters"] });
 }
+var DOCS_SURFACE = "cat_docs", DOCS_HINT = 'CAT help: list_external({surface_id:"cat_docs"}), then read_external({surface_id:"cat_docs",item_id:<topic>}). Read-only docs; CAT controls are in its drawer/hotbar.', topics;
+var init_agent_docs = __esm(() => {
+  topics = [
+    { id: "overview", label: "Setup, scope, cost", text: `CAT (Concurrent Alternate Trajectories; extension another_one) generates parallel alternate swipes of one assistant message. Each selected profile has its own preset and connection/model, with streaming, reasoning, regex rendering and variables retained per swipe.
+Start: CAT sidebar > Settings > Add profile; choose preset and optional connection; open a supported chat; Enable; send normally. Swipes tab shows runs; composer cat icon selects profiles and toggles CAT. Read profiles for configuration, generation for lifecycle, swipes for history/state, troubleshooting for limits.
+One selected profile = one model request: N profiles incur N requests. Separate connections per profile may help provider cache setups; CAT does not guarantee caching. LumiCache can review prepared requests.
+This bridge serves documentation only. It cannot inspect/change CAT settings, enable/disable, generate, select swipes or stop requests. Guide the user through CAT UI; do not invent CAT agent tools or edit its private storage.` },
+    { id: "profiles", label: "Profiles, connections, hotbar", text: `CAT > Settings: Add profile (maximum 20); select a native Lumiverse preset and explicit connection or "Connection active when enabled". The latter resolves when CAT arms for that chat/send, not independently midway through a run. Duplicate presets/connections are allowed. Remove with \xD7; drag to reorder or use Up/Down on the drag handle. Changes save automatically. Disable CAT to edit; Refresh lists reloads presets/connections.
+All configured profiles must have valid presets/connections, even if deselected. Deleted/unavailable choices must be replaced. LumiRealm/Risu presets are excluded.
+Composer cat icon / input-bar CAT action: enable/disable; switch profiles ON/OFF; Manage profiles opens Settings. Keep at least one selected. Selection and enabled state persist across sends, reloads and chat forks; selection changes affect following runs. Settings/activation belong to the user, history to each chat.
+CAT tab displays cat photos; icons/backgrounds rotate on interaction. These are decorative and do not affect generation.` },
+    { id: "generation", label: "Send, stream, stop, cache review", text: `Enable CAT in a private single-character text chat; send normally. CAT intercepts normal browser sends, prepares each selected profile's prompt, then streams requests concurrently into one assistant message's swipes. Dry runs and non-normal generation modes are not CAT runs. Navigate swipes while streaming; each retains its preset's formatting/regex and reasoning.
+Mixed-preset history/selection adds a short instruction to use currently specified prose structures rather than repeat old preset templates. A single-profile CAT setup can switch presets while retaining old messages' rendering.
+Once a send reaches Lumiverse, preparation/generation runs on the server: navigating away or closing the browser does not stop it. Lumiverse must stay running. Reopen the chat to recover saved replies/history. This does not promise recovery across a server/extension restart.
+Stop in Swipes, the composer, or "Stop parallel swipes" cancels active requests; Disable also disarms/stops. Already generated text may remain. A new message can stop previous swipes. Wait for completion or stop before starting another run.
+With LumiCache installed, all profile prompts pass review/force consistency before any swipe starts. Declining one review stops the batch. Handle send approvals in LumiCache, not through the docs bridge.` },
+    { id: "swipes", label: "History, rendering, variables, forks", text: `Swipes tab: current/recent runs show message number, character, time, each profile's preset/connection, progress and errors. Up to 20 runs are retained per chat. Click a non-waiting row for the latest message to open its swipe; older run rows are informational. Use native chat swipe navigation where available. Some requests can fail while others finish; inspect each row's error before retrying.
+Each swipe retains its own preset context and reasoning. Selecting a swipe restores its captured variable state through Lumiverse; avoid manually overwriting CAT metadata or variable snapshots. A variable error means state could not be applied; resolve it before continuing.
+Forks and native chat export/import preserve message-linked CAT data; restored histories use the new chat/message identities. Native history restoration also restores preset contexts. Deleted messages lose their history entries. Edits/deletions during streaming can invalidate a run; CAT must not recreate deleted messages.
+Browser reopening restores saved runs, not transient model execution after a server restart.` },
+    { id: "troubleshooting", label: "Requirements and failure recovery", text: `Requires a current Lumiverse build with CAT's background generation, managed messages, per-swipe preset/reasoning/variables and conditional metadata support; follow the exact "Update Lumiverse" error. Extension minimum is 1.3.0, but required capabilities must also be present.
+Unsupported: group chats, multiplayer rooms, Council with members enabled, temporary chats with presets disabled, LumiRealm/Risu presets. Chats with attachments fall back to ordinary Lumiverse generation because CAT is text-only. Use a private single-character text chat, native presets and Council off.
+"Add a profile"/unavailable choices: Disable, fix every profile in Settings, Refresh lists, Enable. "Another browser controls CAT": disable there first; detached server work may still be running. "Wait"/fork switching: let it finish or Stop. Preparation/provider errors: inspect Swipes details and check the selected connection/preset; a failed batch may leave successful/partial swipes, so inspect before resending.
+Cache pause: open LumiCache in the sending browser, inspect/approve or cancel there; missing browser approval may time out. Docs bridge unavailable: enable both extensions and grant CAT's characters permission for LumiAgent's request-envelope handshake, then restart/refresh discovery. CAT docs require no focused character or live browser and expose no chat/user content.` }
+  ];
+});
 
 // src/backend/index.ts
-registerAgentDocs(spindle);
-var storage = new Storage(spindle.userStorage);
-var leases = new Leases;
-var variableCapture = new VariableCapture(spindle);
-var forks = new Forks(spindle, storage);
-var variableSelection = new VariableSelection(spindle, (user, chat) => forks.ensure(user, chat));
-var active = new Map;
-spindle.on("GENERATION_STARTED", (p, user) => {
-  if (user)
-    active.set(`${user}:${p.chatId}`, p.generationId);
-});
-for (const event of ["GENERATION_ENDED", "GENERATION_STOPPED"])
-  spindle.on(event, (payload, user) => {
-    const p = payload;
-    const key = `${user}:${p.chatId}`;
-    if (active.get(key) === p.generationId)
-      active.delete(key);
-  });
 async function loadCatalog(userId, chatId) {
   if (!spindle.host.capabilities["chat-append-identity-v1"])
     throw new Error("Update Lumiverse to a build with background CAT generation support before enabling CAT.");
@@ -1800,83 +1851,152 @@ async function loadCatalog(userId, chatId) {
   const [settings, connections, history, activation] = await Promise.all([storage.settings(userId), spindle.connections.list(userId), chatId ? storage.history(userId, chatId) : [], storage.activation(userId)]);
   return { settings, history, activation, presets, connections: connections.map((c) => ({ id: c.id, name: c.name, model: c.model })) };
 }
-var automation = new Automation(spindle, storage, leases, loadCatalog, (chatId, userId) => inspectChat(spindle, active, chatId, userId), { capture: variableCapture, selection: variableSelection }, (user, chat) => forks.ensure(user, chat));
-spindle.on("MESSAGE_DELETED", (raw, userId) => {
-  if (!userId)
-    return;
-  const event = raw;
-  storage.removeMessage(userId, event.chatId, event.messageId).then((changed) => {
-    if (changed)
-      spindle.sendToFrontend({ type: "historyChanged" }, userId);
-  }).catch((error) => spindle.log.error(`Could not remove swipe history: ${errorText(error)}`));
-});
-spindle.onFrontendMessage(async (raw, userId, session) => {
-  if (!raw || typeof raw !== "object")
-    return;
-  const msg = raw;
-  if (msg.type !== "request" || typeof msg.id !== "string" || msg.id.length > 100 || !session)
-    return;
-  const input = msg.input && typeof msg.input === "object" ? msg.input : {};
-  try {
-    let value;
-    switch (msg.operation) {
-      case "load":
-        value = await loadCatalog(userId, typeof input.chatId === "string" ? input.chatId : undefined);
-        automation.resume(userId, session, typeof input.chatId === "string" ? input.chatId : undefined);
-        break;
-      case "activation":
-        value = await automation.setActivation(userId, input);
-        break;
-      case "save":
-        value = await storage.save(userId, input.settings);
-        break;
-      case "heartbeat":
-        value = automation.heartbeat(userId, session);
-        break;
-      case "arm":
-        if (typeof input.chatId !== "string" || typeof input.connectionId !== "string")
-          throw new Error("A chat and connection are required.");
-        value = await automation.arm(userId, session, input.chatId, input.connectionId, input.slotIds);
-        break;
-      case "followFork":
-        if (typeof input.chatId !== "string")
-          throw new Error("Open a chat first.");
-        value = await automation.followFork(userId, session, input.chatId);
-        break;
-      case "restoreContexts": {
-        if (typeof input.chatId !== "string")
-          throw new Error("Open a chat first.");
-        await forks.ensure(userId, input.chatId);
-        const chat = await spindle.chats.get(input.chatId, userId);
-        if (!chat)
-          throw new Error("This chat no longer exists.");
-        await restoreRunHistory(spindle, storage, userId, chat, await spindle.chat.getMessages(input.chatId), (runId) => automation.isCurrentRun(userId, runId));
-        const checked = await storage.history(userId, input.chatId);
-        const messages = await restoreMessageContexts(spindle, input.chatId, checked);
-        await storage.reconcileHistory(userId, checked, messages);
-        automation.resume(userId, session, input.chatId);
-        value = { messages, history: await storage.history(userId, input.chatId) };
-        break;
-      }
-      case "disarm":
-        value = await automation.disarm(userId, session, input.stop === true);
-        break;
-      case "selectSwipe": {
-        const runId = String(input.runId);
-        if (typeof input.chatId !== "string")
-          throw new Error("A chat is required.");
-        const run = automation.getRun(userId, runId) || (await storage.history(userId, input.chatId)).find((r) => r.id === runId);
-        if (!run || run.chatId !== input.chatId)
-          throw new Error("This run is no longer available.");
-        await selectSwipe(spindle, run, Number(input.stepIndex), () => variableSelection.sync(userId, run.chatId));
-        value = true;
-        break;
-      }
-      default:
-        throw new Error("Unknown CAT operation.");
+var activateDocs, storage, leases, variableCapture, forks, variableSelection, active, automation;
+var init_backend = __esm(() => {
+  init_storage();
+  init_automation();
+  init_select_swipe();
+  init_variable_capture();
+  init_variable_selection();
+  init_message_contexts();
+  init_forks();
+  init_run_history();
+  init_agent_docs();
+  activateDocs = registerAgentDocs(spindle);
+  spindle.on("CHAT_SWITCHED", (_, user) => {
+    if (user)
+      activateDocs(user);
+  });
+  storage = new Storage(spindle.userStorage);
+  leases = new Leases;
+  variableCapture = new VariableCapture(spindle);
+  forks = new Forks(spindle, storage);
+  variableSelection = new VariableSelection(spindle, (user, chat) => forks.ensure(user, chat));
+  active = new Map;
+  spindle.on("GENERATION_STARTED", (p, user) => {
+    if (user) {
+      active.set(`${user}:${p.chatId}`, p.generationId);
+      activateDocs(user);
     }
-    spindle.sendToFrontend({ type: "reply", id: msg.id, value }, userId, { frontendSessionId: session });
-  } catch (error) {
-    spindle.sendToFrontend({ type: "reply", id: msg.id, error: errorText(error) }, userId, { frontendSessionId: session });
+  });
+  for (const event of ["GENERATION_ENDED", "GENERATION_STOPPED"])
+    spindle.on(event, (payload, user) => {
+      const p = payload;
+      const key = `${user}:${p.chatId}`;
+      if (active.get(key) === p.generationId)
+        active.delete(key);
+    });
+  automation = new Automation(spindle, storage, leases, loadCatalog, (chatId, userId) => inspectChat(spindle, active, chatId, userId), { capture: variableCapture, selection: variableSelection }, (user, chat) => forks.ensure(user, chat));
+  spindle.on("MESSAGE_DELETED", (raw, userId) => {
+    if (!userId)
+      return;
+    const event = raw;
+    storage.removeMessage(userId, event.chatId, event.messageId).then((changed) => {
+      if (changed)
+        spindle.sendToFrontend({ type: "historyChanged" }, userId);
+    }).catch((error) => spindle.log.error(`Could not remove swipe history: ${errorText(error)}`));
+  });
+  spindle.onFrontendMessage(async (raw, userId, session) => {
+    activateDocs(userId);
+    if (!raw || typeof raw !== "object")
+      return;
+    const msg = raw;
+    if (msg.type !== "request" || typeof msg.id !== "string" || msg.id.length > 100 || !session)
+      return;
+    const input = msg.input && typeof msg.input === "object" ? msg.input : {};
+    try {
+      let value;
+      switch (msg.operation) {
+        case "load":
+          value = await loadCatalog(userId, typeof input.chatId === "string" ? input.chatId : undefined);
+          automation.resume(userId, session, typeof input.chatId === "string" ? input.chatId : undefined);
+          break;
+        case "activation":
+          value = await automation.setActivation(userId, input);
+          break;
+        case "save":
+          value = await storage.save(userId, input.settings);
+          break;
+        case "heartbeat":
+          value = automation.heartbeat(userId, session);
+          break;
+        case "arm":
+          if (typeof input.chatId !== "string" || typeof input.connectionId !== "string")
+            throw new Error("A chat and connection are required.");
+          value = await automation.arm(userId, session, input.chatId, input.connectionId, input.slotIds);
+          break;
+        case "followFork":
+          if (typeof input.chatId !== "string")
+            throw new Error("Open a chat first.");
+          value = await automation.followFork(userId, session, input.chatId);
+          break;
+        case "restoreContexts": {
+          if (typeof input.chatId !== "string")
+            throw new Error("Open a chat first.");
+          await forks.ensure(userId, input.chatId);
+          const chat = await spindle.chats.get(input.chatId, userId);
+          if (!chat)
+            throw new Error("This chat no longer exists.");
+          await restoreRunHistory(spindle, storage, userId, chat, await spindle.chat.getMessages(input.chatId), (runId) => automation.isCurrentRun(userId, runId));
+          const checked = await storage.history(userId, input.chatId);
+          const messages = await restoreMessageContexts(spindle, input.chatId, checked);
+          await storage.reconcileHistory(userId, checked, messages);
+          automation.resume(userId, session, input.chatId);
+          value = { messages, history: await storage.history(userId, input.chatId) };
+          break;
+        }
+        case "disarm":
+          value = await automation.disarm(userId, session, input.stop === true);
+          break;
+        case "selectSwipe": {
+          const runId = String(input.runId);
+          if (typeof input.chatId !== "string")
+            throw new Error("A chat is required.");
+          const run = automation.getRun(userId, runId) || (await storage.history(userId, input.chatId)).find((r) => r.id === runId);
+          if (!run || run.chatId !== input.chatId)
+            throw new Error("This run is no longer available.");
+          await selectSwipe(spindle, run, Number(input.stepIndex), () => variableSelection.sync(userId, run.chatId));
+          value = true;
+          break;
+        }
+        default:
+          throw new Error("Unknown CAT operation.");
+      }
+      spindle.sendToFrontend({ type: "reply", id: msg.id, value }, userId, { frontendSessionId: session });
+    } catch (error) {
+      spindle.sendToFrontend({ type: "reply", id: msg.id, error: errorText(error) }, userId, { frontendSessionId: session });
+    }
+  });
+});
+
+// src/backend.ts
+var init_backend2 = __esm(() => {
+  init_backend();
+});
+
+// src/host-backend.ts
+var supported = (spindle.host?.capabilities?.["account-scoped-rpc-pool-v1"] ?? 0) >= 1;
+var branch = null;
+if (supported)
+  await Promise.resolve().then(() => (init_backend2(), {}));
+else {
+  let timer;
+  try {
+    const reported = await Promise.race([
+      spindle.version.getBranch(),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), 1000);
+      })
+    ]);
+    if (reported === "main" || reported === "staging")
+      branch = reported;
+  } catch {} finally {
+    clearTimeout(timer);
   }
+  spindle.log.error(branch === "main" ? "Error! Please update your Lumiverse build. If you are up to date but still getting this error, you are on the wrong branch! Please switch to the staging branch of Lumiverse. You can do this in your operator settings menu. See the discord for help." : branch === "staging" ? "Error! Please update your Lumiverse staging build in Settings > Operator > Check for Updates." : "Error! Please update Lumiverse. The branch could not be identified as main or staging.");
+}
+spindle.onFrontendMessage((raw, userId, session) => {
+  if (!userId || raw?.type !== "lv_host_check")
+    return;
+  spindle.sendToFrontend({ type: "lv_host_support", supported, ...!supported && { branch } }, userId, session ? { frontendSessionId: session } : undefined);
 });
